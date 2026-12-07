@@ -1,6 +1,6 @@
 {
   "name": "project-harness",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "새 프로젝트에 Claude Code 하네스(CLAUDE.md, .claude/settings.json)를 깔고, 작업하면서 점차 보강한다. 위험한 Bash 명령을 막는 공통 가드 훅을 포함한다.",
   "author": { "name": "youngjinson" }
 }

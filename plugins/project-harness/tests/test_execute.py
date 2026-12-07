@@ -324,10 +324,18 @@ class ExecuteTest(unittest.TestCase):
         args = json.loads((self.proj / "review_args.log").read_text())
         self.assertIn("Edit,Write,NotebookEdit", args[args.index("--disallowedTools") + 1])
         self.assertNotIn("bypassPermissions", args)
+        self.assertEqual(args[args.index("--model") + 1], "sonnet")
+        self.assertIn("리뷰 모델: sonnet", (self.proj / "phases/p/review.md").read_text())
         base = self.index()["base_commit"]
         self.assertIn(f"git diff {base}..HEAD", (self.proj / "review_prompt.log").read_text())
         self.assertIn("결과: 통과", (self.proj / "phases/p/review.md").read_text())
         self.assertIn("completed_at", self.index())
+
+    def test_review_model_option(self):
+        r = self.run_exec(["complete", "complete"], "--review-model", "opus")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        args = json.loads((self.proj / "review_args.log").read_text())
+        self.assertEqual(args[args.index("--model") + 1], "opus")
 
     def test_review_blocker_stops_phase(self):
         review = {"summary": "bad", "requirements": [],

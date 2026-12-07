@@ -2,7 +2,7 @@
 """phases/<phase>/의 step을 하나씩 새 Claude 세션으로 실행하고, 끝나면 별도 세션이 리뷰한다.
 
 사용법:
-    python3 scripts/execute.py <phase> [--push] [--bypass] [--timeout 초]
+    python3 scripts/execute.py <phase> [--push] [--bypass] [--timeout 초] [--review-model 모델]
 
 - step마다 `claude -p`를 새로 띄우고, 세션이 phases/<phase>/index.json의 status를 갱신한다.
 - 세션이 completed라고 하면 step 파일의 Acceptance Criteria 명령을 실행기가 직접 다시 돌린다.
@@ -13,6 +13,7 @@
   phases/에 새로 만든 파일은 지운다.
 - 모든 step이 끝나면 코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰해
   phases/<phase>/review.md에 남긴다. 막아야 할 문제가 있으면 phase를 완료하지 않는다(exit 4).
+  구현과 같은 실수를 덜 공유하도록 리뷰는 다른 모델로 돌린다(기본 sonnet, --review-model로 변경).
 - 기본 권한 모드는 acceptEdits다. 파일 편집은 자동 허용, Bash는 .claude/settings.json의
   allow 목록에 있는 명령만 실행된다. --bypass는 모든 권한 확인을 끈다(가드 훅만 남음).
 """
@@ -85,8 +86,9 @@ def die(msg, code=1):
 
 
 class Runner:
-    def __init__(self, phase, push, bypass, timeout):
+    def __init__(self, phase, push, bypass, timeout, review_model):
         self.phase = phase
+        self.review_model = review_model
         self.push = push
         self.mode = "bypassPermissions" if bypass else "acceptEdits"
         self.timeout = timeout
@@ -351,7 +353,7 @@ class Runner:
 
     def review(self):
         """코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰한다. 막아야 할 문제 목록을 돌려준다."""
-        print("  … 리뷰", flush=True)
+        print(f"  … 리뷰 (모델: {self.review_model})", flush=True)
         base = read_json(self.index_path)["base_commit"]
         steps = "\n".join(f"- phases/{self.phase}/step{s['step']}.md" for s in self.steps())
         prompt = (
@@ -370,7 +372,8 @@ class Runner:
             "그 밖의 개선점은 minor다. 추측이 아니라 코드에서 확인한 것만 적어라.\n"
             "3. summary: 전체 평가 한두 문장."
         )
-        cmd = ["claude", "-p", "--output-format", "json", "--json-schema", json.dumps(REVIEW_SCHEMA),
+        cmd = ["claude", "-p", "--output-format", "json", "--model", self.review_model,
+               "--json-schema", json.dumps(REVIEW_SCHEMA),
                "--allowedTools", REVIEW_TOOLS, "--disallowedTools", "Edit,Write,NotebookEdit", "--", prompt]
         log = self.dir / "review-output.json"
         try:
@@ -385,7 +388,7 @@ class Runner:
         problems = [f"[{f['file']}] {f['issue']}" for f in review["findings"] if f["severity"] == "blocker"]
         problems += [f"요구사항 미{'구현' if not q['implemented'] else ' 테스트'}: {q['requirement']}"
                      for q in review["requirements"] if not (q["implemented"] and q["tested"])]
-        lines = [f"# 리뷰: {self.phase}", "", f"- 시각: {now()}", f"- 범위: `{base[:7]}..HEAD`",
+        lines = [f"# 리뷰: {self.phase}", "", f"- 시각: {now()}", f"- 범위: `{base[:7]}..HEAD`", f"- 리뷰 모델: {self.review_model}",
                  f"- 결과: {'통과' if not problems else f'막아야 할 문제 {len(problems)}건'}", "",
                  review["summary"], "", "## 요구사항", "", "| 요구사항 | 구현 | 테스트 | 근거 |", "|---|---|---|---|"]
         lines += [f"| {q['requirement']} | {'✓' if q['implemented'] else '✗'} | {'✓' if q['tested'] else '✗'} | {q['evidence']} |"
@@ -427,8 +430,10 @@ def main():
     ap.add_argument("--push", action="store_true", help="리뷰 통과 후 브랜치를 push")
     ap.add_argument("--bypass", action="store_true", help="step 세션의 권한 확인을 끔 (가드 훅만 남음, 리뷰는 항상 읽기 전용)")
     ap.add_argument("--timeout", type=int, default=1800, help="세션 한 번의 제한 시간(초)")
+    ap.add_argument("--review-model", default="sonnet",
+                    help="리뷰 세션 모델. step 세션(기본 모델)과 다르게 두어 같은 실수를 덜 공유하게 한다 (기본: sonnet)")
     a = ap.parse_args()
-    Runner(a.phase, a.push, a.bypass, a.timeout).run()
+    Runner(a.phase, a.push, a.bypass, a.timeout, a.review_model).run()
 
 
 if __name__ == "__main__":

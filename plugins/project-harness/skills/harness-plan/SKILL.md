@@ -87,10 +87,11 @@ phase 이름은 `{순번}-{slug}` 형식이다 (예: `0-mvp`, `1-auth`).
 ```bash
 python3 scripts/execute.py 0-mvp            # 순서대로 실행
 python3 scripts/execute.py 0-mvp --push     # 끝나면 push
+python3 scripts/execute.py 0-mvp --review-model opus   # 리뷰 모델 변경 (기본 sonnet)
 nohup python3 scripts/execute.py 0-mvp > phases/0-mvp/run.log 2>&1 &   # 백그라운드
 ```
 
-- 모든 step이 끝나면 코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰해 `phases/{phase}/review.md`를 남긴다. 요구사항마다 구현과 테스트 여부를 확인하므로, **docs의 요구사항은 하나씩 확인할 수 있게 목록으로 적는 것이 좋다.**
+- 모든 step이 끝나면 코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰해 `phases/{phase}/review.md`를 남긴다. 리뷰는 step과 다른 모델(기본 sonnet)로 돌려 같은 실수를 덜 공유하게 한다. 요구사항마다 구현과 테스트 여부를 확인하므로, **docs의 요구사항은 하나씩 확인할 수 있게 목록으로 적는 것이 좋다.**
 - 종료 코드: 0 완료, 1 실패(error), 2 blocked, 3 신뢰되지 않은 폴더, 4 리뷰에서 막아야 할 문제 발견.
 - 리뷰에서 막히면 `review.md`를 보고, 고칠 step을 phase에 추가하거나 직접 고친 뒤 다시 실행한다. 남은 step이 없으면 리뷰만 다시 한다.
 - `error`나 `blocked`로 멈추면 `phases/{phase}/index.json`의 사유를 보고 해결한 뒤, 그 step의 `status`를 `"pending"`으로 바꾸고 다시 실행한다.
