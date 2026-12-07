@@ -2,22 +2,59 @@
 
 새 프로젝트마다 재사용하는 Claude Code 하네스 플러그인(`project-harness`)을 담은 로컬 마켓플레이스.
 
-## 설치 (한 번만)
+## 설치
+
+Claude Code 안에서 실행합니다.
 
 ```
 /plugin marketplace add ~/developer/auto-process
 /plugin install project-harness@auto-process
 ```
 
-## 사용
+- 설치 범위는 설치할 때 고릅니다. **user**(기본): 모든 프로젝트, **project**: 그 프로젝트만 (팀과 공유), **local**: 그 프로젝트만 (나만).
+- 설치만으로는 프로젝트에 파일이 생기지 않습니다. 스킬을 실행할 때 생깁니다.
+- 설치 후 Claude Code를 다시 시작합니다.
+- 플러그인을 고친 뒤 반영: `plugin.json`의 version을 올리고 `claude plugin marketplace update auto-process`, `claude plugin update project-harness@auto-process` 후 재시작.
+- 삭제: `/plugin uninstall project-harness@auto-process`
 
-| 시점 | 명령 | 하는 일 |
+## 사용법
+
+새 프로젝트에서 이 순서로 진행합니다.
+
+1. **폴더 신뢰**: 프로젝트 폴더에서 `claude`를 한 번 실행해 신뢰 창을 승인합니다. 신뢰하지 않으면 `.claude/settings.json`의 허용 목록이 자동 실행에 적용되지 않습니다.
+2. **하네스 만들기**: `/project-harness:harness-init` → `CLAUDE.md`와 `.claude/settings.json`이 생깁니다. `TODO`로 남은 곳을 채웁니다.
+3. **요구사항 적기**: `docs/`에 만들 기능의 요구사항을 목록으로 적습니다. 리뷰가 이 목록을 하나씩 대조합니다.
+4. **계획**: `/project-harness:harness-plan` → step 초안을 **직접 읽고 승인**하면 `phases/`와 `scripts/execute.py`가 생깁니다.
+5. **자동 실행**: 터미널에서
+   ```
+   python3 scripts/execute.py 0-mvp
+   ```
+   step마다 새 Claude 세션이 구현하고, 실행기가 AC를 직접 확인해 커밋합니다. 끝나면 다른 모델이 리뷰합니다.
+6. **확인**: `phases/0-mvp/review.md`를 읽고 `feat-0-mvp` 브랜치를 머지합니다.
+7. **보강**: 막히거나 같은 지시를 반복하게 되면 `/project-harness:harness-improve`.
+
+위험한 Bash 명령(`rm -rf /`, main 강제 푸시, `curl | sh`)은 가드 훅이 항상 막습니다.
+
+### execute.py 옵션
+
+| 옵션 | 뜻 |
+|---|---|
+| `--push` | 리뷰 통과 후 브랜치 push |
+| `--bypass` | step 세션의 권한 확인을 끔 (가드 훅만 남음) |
+| `--timeout 초` | 세션 한 번의 제한 시간 (기본 1800) |
+| `--review-model 모델` | 리뷰 모델 (기본 `sonnet`) |
+
+백그라운드 실행: `nohup python3 scripts/execute.py 0-mvp > phases/0-mvp/run.log 2>&1 &`
+
+### 멈췄을 때 (종료 코드)
+
+| 코드 | 뜻 | 할 일 |
 |---|---|---|
-| 새 프로젝트 시작 | `/project-harness:harness-init` | 스택(Node/Python/무관)을 감지해 `CLAUDE.md`와 `.claude/settings.json` 생성 |
-| 기능 구현 계획 | `/project-harness:harness-plan` | docs를 읽고 step으로 나눠 `phases/`를 만들고 `scripts/execute.py`를 복사 |
-| 자동 실행 | `python3 scripts/execute.py <phase>` | step마다 새 Claude 세션 실행, 세션이 완료를 보고하면 AC 명령을 직접 다시 실행해 확인, 실패하면 재시도, step마다 커밋 |
-| 작업 중 마찰이 생겼을 때 | `/project-harness:harness-improve` | 세션의 실수, 반복 지시, phases의 실패 기록을 근거로 프로젝트 하네스 보강 제안 |
-| 항상 | (자동) | 공통 가드 훅이 위험한 Bash 명령을 막음 |
+| 0 | 완료 | `review.md` 확인 |
+| 1 | step이 3번 실패 | index.json의 `error_message`를 보고 고친 뒤 status를 `pending`으로 바꿔 다시 실행 |
+| 2 | blocked | `blocked_reason` 해결 (대개 allow 목록에 명령 추가) 후 `pending`으로 바꿔 다시 실행 |
+| 3 | 신뢰되지 않은 폴더 | 1번(폴더 신뢰) 후 다시 실행 |
+| 4 | 리뷰에서 문제 발견 | `review.md`를 보고 고칠 step을 추가하거나 직접 고친 뒤 다시 실행 |
 
 ## 구조
 
@@ -28,8 +65,8 @@ plugins/project-harness/
 └── skills/
     ├── harness-init/    # + templates/ (CLAUDE.md, settings.*.json)
     ├── harness-plan/    # + scripts/execute.py
-    └── harness-improve/
-tests/                   # execute.py 테스트 (가짜 claude 사용)
+│   └── harness-improve/
+└── tests/              # execute.py 테스트 (가짜 claude 사용)
 ```
 
 - 프로젝트별 보강 결과는 각 프로젝트의 `CLAUDE.md`와 `.claude/`에 쌓입니다.
