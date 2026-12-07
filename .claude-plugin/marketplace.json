@@ -1,0 +1,12 @@
+{
+  "name": "auto-process",
+  "description": "개인용 프로젝트 하네스 마켓플레이스",
+  "owner": { "name": "youngjinson" },
+  "plugins": [
+    {
+      "name": "project-harness",
+      "description": "새 프로젝트에 Claude Code 하네스를 깔고, 작업하면서 점차 보강한다",
+      "source": "./plugins/project-harness"
+    }
+  ]
+}
