@@ -52,6 +52,10 @@ if action == "tamper_other_phase":
     a = json.loads(Path("phases/a/index.json").read_text())
     a.pop("locked_tests")
     Path("phases/a/index.json").write_text(json.dumps(a))
+if action == "add_phase_file":
+    Path("phases/p/step9.md").write_text("session made this")
+    Path("phases/b").mkdir()
+    Path("phases/b/index.json").write_text("{}")
 if action == "edit_ac":
     Path(f"phases/p/step{step['step']}.md").write_text("## Acceptance Criteria\n```bash\ntrue\n```\n")
 if action not in ("error", "blocked", "noop", "sleep"):
@@ -303,6 +307,14 @@ class ExecuteTest(unittest.TestCase):
         r = self.run_exec(["tamper_other_phase", "complete"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("old.txt", json.loads((self.proj / "phases/a/index.json").read_text())["locked_tests"])
+
+    def test_session_created_phase_files_are_removed(self):
+        r = self.run_exec(["add_phase_file", "complete"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.proj / "phases/p/step9.md").exists())
+        self.assertFalse((self.proj / "phases/b/index.json").exists())
+        self.assertNotIn("step9.md", self.git("ls-files"))
+        self.assertTrue((self.proj / "phases/p/step0-output.json").exists())
 
     # --- 리뷰 ---
 

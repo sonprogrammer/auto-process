@@ -9,7 +9,8 @@
   통과하면 커밋하고 다음 step으로, 실패하면 에러를 넣어 최대 3번 재시도, blocked면 멈춘다(exit 2).
 - TDD: "type": "test"인 step은 AC가 실패하고 그 출력이 "red_expect" 패턴과 맞아야 완료된다(Red).
   완료되면 "tests" 파일을 잠근다. 잠금은 모든 phase에 걸쳐 유지되고, 바뀌면 되돌린 뒤 실패로 처리한다.
-- 세션이 다른 phase의 기록, step 파일, 이 실행기를 고치면 실행 후 마지막 커밋으로 되돌린다.
+- 세션이 다른 phase의 기록, step 파일, 이 실행기를 고치면 실행 후 마지막 커밋으로 되돌리고,
+  phases/에 새로 만든 파일은 지운다.
 - 모든 step이 끝나면 코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰해
   phases/<phase>/review.md에 남긴다. 막아야 할 문제가 있으면 phase를 완료하지 않는다(exit 4).
 - 기본 권한 모드는 acceptEdits다. 파일 편집은 자동 허용, Bash는 .claude/settings.json의
@@ -245,6 +246,13 @@ class Runner:
         if changed:
             git("checkout", "HEAD", "--", *changed)
             print(f"    경고: 세션이 고친 보호 파일을 되돌림: {', '.join(changed)}")
+        # preflight가 phases를 커밋해 두므로, 추적되지 않는 파일은 세션이 만든 것이다 (실행기 로그 제외)
+        new = [f for f in git("ls-files", "--others", "--exclude-standard", "--", "phases").stdout.split()
+               if not f.endswith("-output.json")]
+        for f in new:
+            (ROOT / f).unlink()
+        if new:
+            print(f"    경고: 세션이 phases에 만든 파일을 지움: {', '.join(new)}")
 
     def restore_locked(self, locked, allowed):
         """잠긴 테스트 파일이 바뀌었으면 마지막 커밋 내용으로 되돌리고 그 목록을 돌려준다."""
