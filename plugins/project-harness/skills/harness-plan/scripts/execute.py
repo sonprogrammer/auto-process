@@ -12,7 +12,8 @@
 - 세션이 다른 phase의 기록, step 파일, 이 실행기를 고치면 실행 후 마지막 커밋으로 되돌리고,
   phases/에 새로 만든 파일은 지운다.
 - 모든 step이 끝나면 코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰해
-  phases/<phase>/review.md에 남긴다. 막아야 할 문제가 있으면 phase를 완료하지 않는다(exit 4).
+  phases/<phase>/review.md에 남긴다. 막아야 할 문제가 있으면 새 세션이 고치고 마지막 step의 AC로 확인한 뒤
+  다시 리뷰한다. 최대 2번 고치고, 그래도 막히거나 사람이 정해야 하면 phase를 완료하지 않는다(exit 4).
   구현과 같은 실수를 덜 공유하도록 리뷰는 다른 모델로 돌린다(기본 sonnet, --review-model로 변경).
 - 기본 권한 모드는 acceptEdits다. 파일 편집은 자동 허용, Bash는 .claude/settings.json의
   allow 목록에 있는 명령만 실행된다. --bypass는 모든 권한 확인을 끈다(가드 훅만 남음).
@@ -28,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_ATTEMPTS = 3
+MAX_FIXES = 2  # 리뷰에서 막힌 문제를 자동으로 고치는 횟수
 # git add 할 때 빼는 경로: 실수로 만들어진 비밀 파일이 커밋되지 않게 한다
 SECRET_EXCLUDES = [":!.env", ":!.env.*", ":!**/.env", ":!**/.env.*", ":!*.pem", ":!*.key"]
 # phase index.json에서 실행기만 쓰는 필드: 세션이 고쳐도 실행 후 되돌린다
@@ -40,12 +42,13 @@ REVIEW_SCHEMA = {
         "summary": {"type": "string"},
         "requirements": {"type": "array", "items": {
             "type": "object",
-            "required": ["requirement", "implemented", "tested", "evidence"],
+            "required": ["requirement", "implemented", "tested", "evidence", "human_check"],
             "properties": {
                 "requirement": {"type": "string"},
                 "implemented": {"type": "boolean"},
-                "tested": {"type": "boolean"},
+                "tested": {"type": "string", "enum": ["yes", "no", "human"]},
                 "evidence": {"type": "string"},
+                "human_check": {"type": "string"},
             }}},
         "findings": {"type": "array", "items": {
             "type": "object",
@@ -56,6 +59,15 @@ REVIEW_SCHEMA = {
                 "issue": {"type": "string"},
                 "suggestion": {"type": "string"},
             }}},
+    },
+}
+
+FIX_SCHEMA = {
+    "type": "object",
+    "required": ["status", "summary"],
+    "properties": {
+        "status": {"type": "string", "enum": ["fixed", "blocked"]},
+        "summary": {"type": "string"},
     },
 }
 
@@ -98,6 +110,7 @@ class Runner:
         if not self.index_path.exists():
             die(f"{self.index_path} 가 없습니다")
         self.branch = f"feat-{phase}"
+        self.fixed = []  # 리뷰에서 막힌 문제를 자동으로 고친 내용
 
     # --- 상태 ---
 
@@ -284,10 +297,11 @@ class Runner:
             return f"세션은 completed라고 보고했지만 실행기가 AC를 다시 돌려 보니 실패함 (exit {ac[0]}):\n{ac[1][-1500:]}"
         return None
 
-    def commit(self, label, what):
-        git("add", "-A", "--", ".", *SECRET_EXCLUDES)
-        if git("diff", "--cached", "--quiet").returncode != 0:
-            r = git("commit", "-m", f"{label}({self.phase}): {what}")
+    def commit(self, label, what, *only):
+        """only를 주면 그 경로만 커밋한다. 리뷰 기록에 다른 곳에서 고치던 파일이 섞이지 않게 한다."""
+        git("add", "-A", "--", *(only or ["."]), *SECRET_EXCLUDES)
+        if git("diff", "--cached", "--quiet", "--", *only).returncode != 0:
+            r = git("commit", "-m", f"{label}({self.phase}): {what}", "--", *only)
             if r.returncode != 0:
                 print(f"    경고: 커밋 실패: {r.stderr.strip()}")
 
@@ -351,76 +365,199 @@ class Runner:
 
     # --- 리뷰 ---
 
+    def ask(self, log_name, schema, *args):
+        """Claude를 실행해 schema에 맞는 답을 받는다. 받지 못하면 None."""
+        cmd = ["claude", "-p", "--output-format", "json", "--json-schema", json.dumps(schema), *args]
+        log = self.dir / log_name
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                               timeout=self.timeout, stdin=subprocess.DEVNULL)
+            write_json(log, {"exit_code": r.returncode, "stdout": r.stdout, "stderr": r.stderr[-2000:]})
+            return json.loads(r.stdout)["structured_output"]
+        except subprocess.TimeoutExpired:
+            write_json(log, {"timeout": self.timeout})
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass
+        return None
+
+    def previous_review(self):
+        """마지막으로 커밋한 리뷰와 그 뒤에 바뀐 것을 보는 방법. 처음이면 빈 문자열."""
+        path = self.dir / "review.md"
+        commit = git("log", "-1", "--format=%h", "--", path.relative_to(ROOT).as_posix()).stdout.strip()
+        if not commit or not path.exists():
+            return ""
+        return (
+            "## 앞 리뷰\n\n"
+            f"이 phase는 이미 리뷰했다. 그 뒤에 바뀐 것은 `git diff {commit}..HEAD -- . ':!phases'`다. "
+            "막혔던 문제가 해결됐는지와 그 뒤에 바뀐 코드를 먼저 보라. 앞에서 통과한 요구사항을 통과하지 못한 것으로 바꾸려면, "
+            "그 뒤에 바뀐 코드 때문이거나 앞 리뷰가 틀렸다는 근거를 evidence에 적어라. "
+            "앞 리뷰의 기준이 아래 \"할 일\"과 다르면 \"할 일\"을 따르라.\n\n"
+            f"<앞 리뷰>\n{path.read_text(encoding='utf-8')}</앞 리뷰>\n\n"
+        )
+
+    def step_files(self):
+        return "\n".join(f"- phases/{self.phase}/step{s['step']}.md" for s in self.steps())
+
     def review(self):
-        """코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰한다. 막아야 할 문제 목록을 돌려준다."""
+        """코드를 쓰지 않은 새 세션이 읽기 전용으로 브랜치 변경을 리뷰한다. 막아야 할 문제와 사람이 확인할 것을 돌려준다."""
         print(f"  … 리뷰 (모델: {self.review_model})", flush=True)
         base = read_json(self.index_path)["base_commit"]
-        steps = "\n".join(f"- phases/{self.phase}/step{s['step']}.md" for s in self.steps())
         prompt = (
             "너는 이 변경을 처음 보는 리뷰어다. 코드를 고치지 말고 읽기만 하라.\n\n"
             f"{self.guardrails()}\n\n---\n\n"
             f"## 리뷰 대상\n\n`git diff {base}..HEAD -- . ':!phases' ':!scripts/execute.py'`로 변경을 보고, 필요하면 파일을 직접 읽어라.\n"
             "각 step의 Acceptance Criteria(테스트 포함)가 통과하는 것은 실행기가 이미 직접 실행해 확인했다. "
             "테스트를 실행하지 말고, 테스트가 무엇을 검사하는지와 코드가 맞는지를 읽어서 판단하라.\n"
-            f"구현 계획은 다음 step 파일에 있다:\n{steps}\n\n"
+            f"구현 계획은 다음 step 파일에 있다:\n{self.step_files()}\n\n"
+            f"{self.previous_review()}"
             "## 할 일\n\n"
-            "1. requirements: docs의 요구사항과 step 파일의 작업을 하나씩 나열하고, 각각 구현됐는지(implemented)와 "
-            "그 동작을 실제로 검사하는 테스트가 있는지(tested)를 코드에서 근거(evidence: 파일과 함수 이름)를 찾아 판단하라. "
-            "근거를 찾지 못하면 false다.\n"
+            "1. requirements: docs의 요구사항과 step 파일의 작업을 하나씩 나열하고 코드에서 근거(evidence: 파일과 함수 이름)를 찾아 판단하라. "
+            "만들지 않기로 한 것, 다음 단계로 미룬 것, 금지사항은 나열하지 마라. 그것을 어겼을 때만 findings에 적어라.\n"
+            "   - implemented: 구현됐는가. 근거를 찾지 못하면 false다.\n"
+            "   - tested: 그 동작을 실제로 검사하는 테스트가 있으면 \"yes\", 없으면 \"no\"다. 근거를 찾지 못하면 \"no\"다.\n"
+            "     실제 기기나 실제 외부 서비스가 있어야만 볼 수 있어 테스트로 검사할 것이 전혀 없으면 \"human\"이다. "
+            "일부라도 테스트로 검사할 수 있으면(설정값, 계산, 화면 크기에 따른 배치, 가짜 객체나 시각을 넣어 만들 수 있는 상태) "
+            "그 부분에 테스트가 있는지로 \"yes\"나 \"no\"를 정하라. 테스트를 쓰기 번거롭다는 이유로 \"human\"을 쓰지 마라.\n"
+            "   - human_check: 테스트가 있어도 실제 기기나 실제 외부 서비스에서 한 번 봐야 하는 것이 있으면, "
+            "사람이 무엇을 어떻게 확인할지 한 문장으로 적어라. tested가 \"human\"이면 반드시 적고, 확인할 것이 없으면 빈 문자열로 두어라.\n"
             "2. findings: 문제를 찾아라. 다음은 blocker다: 요구사항과 다른 동작, 실행하면 드러나는 버그, 보안 문제, "
-            "CLAUDE.md의 CRITICAL 규칙 위반, 항상 통과하거나 실제 동작을 검사하지 않는 테스트. "
+            "CLAUDE.md의 CRITICAL 규칙 위반, 만들지 않기로 한 것이나 금지사항을 어긴 것, 항상 통과하거나 실제 동작을 검사하지 않는 테스트. "
             "그 밖의 개선점은 minor다. 추측이 아니라 코드에서 확인한 것만 적어라.\n"
             "3. summary: 전체 평가 한두 문장."
         )
-        cmd = ["claude", "-p", "--output-format", "json", "--model", self.review_model,
-               "--json-schema", json.dumps(REVIEW_SCHEMA),
-               "--allowedTools", REVIEW_TOOLS, "--disallowedTools", "Edit,Write,NotebookEdit", "--", prompt]
-        log = self.dir / "review-output.json"
-        try:
-            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                               timeout=self.timeout, stdin=subprocess.DEVNULL)
-            write_json(log, {"exit_code": r.returncode, "stdout": r.stdout, "stderr": r.stderr[-2000:]})
-            review = json.loads(r.stdout)["structured_output"]
-        except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError):
-            die(f"리뷰 결과를 받지 못했습니다. {log.relative_to(ROOT)}를 확인하세요. 다시 실행하면 리뷰만 다시 합니다")
+        review = self.ask("review-output.json", REVIEW_SCHEMA, "--model", self.review_model,
+                          "--allowedTools", REVIEW_TOOLS, "--disallowedTools", "Edit,Write,NotebookEdit", "--", prompt)
+        if review is None:
+            log = (self.dir / "review-output.json").relative_to(ROOT)
+            die(f"리뷰 결과를 받지 못했습니다. {log}를 확인하세요. 다시 실행하면 리뷰만 다시 합니다")
         self.restore_protected()
 
+        for q in review["requirements"]:
+            q["human_check"] = q["human_check"].strip()
+            if q["tested"] == "human" and not q["human_check"]:
+                q["tested"] = "no"  # 무엇을 확인할지 적지 않았으면 그냥 테스트가 없는 것이다
         problems = [f"[{f['file']}] {f['issue']}" for f in review["findings"] if f["severity"] == "blocker"]
         problems += [f"요구사항 미{'구현' if not q['implemented'] else ' 테스트'}: {q['requirement']}"
-                     for q in review["requirements"] if not (q["implemented"] and q["tested"])]
+                     for q in review["requirements"] if not q["implemented"] or q["tested"] == "no"]
+        checks = [f"{q['requirement']}: {q['human_check']}" for q in review["requirements"] if q["human_check"]]
         lines = [f"# 리뷰: {self.phase}", "", f"- 시각: {now()}", f"- 범위: `{base[:7]}..HEAD`", f"- 리뷰 모델: {self.review_model}",
                  f"- 결과: {'통과' if not problems else f'막아야 할 문제 {len(problems)}건'}", "",
                  review["summary"], "", "## 요구사항", "", "| 요구사항 | 구현 | 테스트 | 근거 |", "|---|---|---|---|"]
-        lines += [f"| {q['requirement']} | {'✓' if q['implemented'] else '✗'} | {'✓' if q['tested'] else '✗'} | {q['evidence']} |"
+        lines += [f"| {q['requirement']} | {'✓' if q['implemented'] else '✗'} | "
+                  f"{ {'yes': '✓', 'no': '✗', 'human': '사람'}[q['tested']]} | {q['evidence']} |"
                   for q in review["requirements"]]
+        if checks:
+            lines += ["", "## 사람이 확인할 것", "", *(f"- {c}" for c in checks)]
+        if self.fixed:
+            lines += ["", "## 자동으로 고친 것", "", *(f"{n}. {text}" for n, text in enumerate(self.fixed, 1))]
         lines += ["", "## 발견한 문제", ""]
         lines += [f"- **{f['severity']}** `{f['file']}`: {f['issue']} → {f['suggestion']}" for f in review["findings"]] or ["- 없음"]
         (self.dir / "review.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return problems
+        return problems, checks
+
+    def uncommitted(self):
+        """phases 밖에서 커밋하지 않은 변경. 리뷰는 커밋한 것만 본다."""
+        return git("status", "--porcelain", "--", ".", ":!phases", *SECRET_EXCLUDES).stdout.splitlines()
+
+    def fix(self, problems, prev_error, num):
+        """새 세션이 리뷰에서 막힌 문제를 고친다. 확인을 통과하면 커밋하고 None, 아니면 이유를 돌려준다."""
+        print(f"  … 자동 수정 {num}/{MAX_FIXES}", flush=True)
+        last = self.steps()[-1]
+        last = {**last, "text": (self.dir / f"step{last['step']}.md").read_text(encoding="utf-8")}
+        index, locked = self.index_path.read_text(encoding="utf-8"), self.all_locks()
+        review_rel = (self.dir / "review.md").relative_to(ROOT)
+        prompt = "\n\n---\n\n".join(p for p in (
+            "리뷰에서 막힌 문제만 고쳐라. 이 세션은 사람 없이 실행되므로 질문하지 마라.",
+            self.guardrails(),
+            "## 막힌 문제\n\n" + "\n".join(f"- {p}" for p in problems)
+            + f"\n\n근거와 제안은 `{review_rel}`에 있다. 구현 계획은 다음 step 파일에 있다:\n{self.step_files()}",
+            f"## 이전 시도가 실패했다. 아래 내용을 보고 고쳐라\n\n{prev_error}" if prev_error else "",
+            "## 작업 규칙\n\n"
+            "1. 위의 막힌 문제만 고쳐라. minor로 적힌 것이나 다른 개선은 하지 마라.\n"
+            "2. 테스트가 없다는 문제면 그 동작을 실제로 검사하는 테스트를 더하라. 구현을 잠깐 망가뜨리면 실패하는지 확인하고 되돌려라.\n"
+            "3. 리뷰를 통과하려고 기존 테스트를 약하게 하거나 지우지 마라."
+            + (f" 다음 파일은 잠겨 있으니 테스트는 새 파일에 써라: {', '.join(locked)}" if locked else "") + "\n"
+            "4. CLAUDE.md, docs/, phases/, scripts/execute.py는 고치지 마라. git commit도 하지 마라. 실행기가 커밋한다.\n"
+            "5. 끝나기 전에 아래 명령이 통과하는지 확인하라. 실행기가 다시 실행해 확인한다.\n"
+            "6. 하나라도 사람이 정하거나 해야 하면(요구사항이 애매함, 기준 문서를 고쳐야 함, 비밀 값이나 외부 서비스가 필요함, "
+            "명령 권한이 거부됨) 아무것도 바꾸지 말고 status를 \"blocked\"로, summary에 무엇이 필요한지 적어라. "
+            "다 고쳤으면 status를 \"fixed\"로, summary에 무엇을 고쳤는지 한 줄로 적어라.",
+            last["text"][last["text"].find("## Acceptance Criteria"):] if "## Acceptance Criteria" in last["text"] else "",
+        ) if p)
+        result = self.ask(f"fix{num}-output.json", FIX_SCHEMA, "--permission-mode", self.mode, "--", prompt)
+
+        # 세션이 고치면 안 되는 것을 되돌린다
+        self.restore_protected()
+        self.index_path.write_text(index, encoding="utf-8")
+        rules = git("status", "--porcelain", "--", "CLAUDE.md", "docs").stdout.splitlines()
+        if rules:
+            # 사람이 동시에 고쳤을 수도 있어서 되돌리지 않는다
+            die("자동으로 고치는 동안 기준 문서가 바뀌어 멈췄습니다. 커밋하지 않고 그대로 두었으니 확인하세요:\n"
+                + "\n".join(f"    {line}" for line in rules), code=4)
+        changed = self.restore_locked(locked, [])
+        if changed:
+            return (f"잠긴 테스트 파일을 수정함: {', '.join(changed)}. 실행기가 원래대로 되돌렸다. "
+                    "테스트는 새 파일에 쓰고 잠긴 파일은 고치지 마라")
+        if result is None:
+            return f"고친 결과를 받지 못함. 로그: phases/{self.phase}/fix{num}-output.json"
+        if result["status"] == "blocked":
+            die(f"리뷰에서 막힌 문제에 사람이 필요합니다: {result['summary']}", code=4)
+        error = self.check(last)
+        if error:
+            return error
+        self.fixed.append(result["summary"])
+        self.commit("fix", f"review fix {num}")
+        print(f"  ✓ 고침: {result['summary']}")
+        return None
+
+    def review_until_pass(self):
+        """리뷰하고, 막히면 고치고 다시 리뷰한다. 통과하면 사람이 확인할 것을 돌려준다."""
+        fixes = 0
+        review_rel = (self.dir / "review.md").relative_to(ROOT)
+        while True:
+            others = self.uncommitted()
+            if others:
+                print(f"    경고: 커밋하지 않은 변경은 리뷰하지 않습니다: {', '.join(line[3:] for line in others)}")
+            problems, checks = self.review()
+            if not problems:
+                return checks
+            self.update_top("review")
+            self.commit("chore", "review", "phases")
+            print(f"  ↻ 리뷰에서 막아야 할 문제 {len(problems)}건")
+            for p in problems:
+                print(f"    - {p}")
+            guide = (f"{review_rel}를 보고,\n    고칠 step을 phases/{self.phase}/index.json에 추가하거나 직접 고쳐 커밋한 뒤 다시 실행하세요")
+            if others:
+                die(f"커밋하지 않은 변경과 섞일 수 있어 자동으로 고치지 않았습니다. {guide}", code=4)
+            error = None
+            while True:
+                if fixes == MAX_FIXES:
+                    left = "\n    커밋하지 않은 변경은 검사를 통과하지 못한 마지막 수정입니다" if self.uncommitted() else ""
+                    die(f"자동으로 {MAX_FIXES}번 고쳤지만 리뷰를 통과하지 못했습니다. {guide}{left}", code=4)
+                fixes += 1
+                error = self.fix(problems, error, fixes)
+                if error is None:
+                    break
+                print(f"  ↻ 수정 실패: {error.splitlines()[0]}")
 
     def run(self):
         print(f"\n== phase: {self.phase} ==")
         self.preflight()
         while (step := next((s for s in self.steps() if s["status"] == "pending"), None)):
             self.run_step(step)
-        problems = self.review()
-        review_rel = (self.dir / "review.md").relative_to(ROOT)
-        if problems:
-            self.update_top("review")
-            self.commit("chore", "review")
-            for p in problems:
-                print(f"    - {p}")
-            die(f"리뷰에서 막아야 할 문제 {len(problems)}건이 나왔습니다. {review_rel}를 보고,\n"
-                f"    고칠 step을 phases/{self.phase}/index.json에 추가해 다시 실행하거나 직접 고친 뒤 다시 실행하세요",
-                code=4)
+        checks = self.review_until_pass()
         self.update_index(completed_at=now())
         self.update_top("completed")
-        self.commit("chore", "done")
+        self.commit("chore", "done", "phases")
         if self.push:
             r = git("push", "-u", "origin", self.branch)
             if r.returncode != 0:
                 die(f"push 실패: {r.stderr.strip()}")
-        print(f"  ✓ 리뷰 통과: {review_rel}")
+        print(f"  ✓ 리뷰 통과: {(self.dir / 'review.md').relative_to(ROOT)}")
+        if checks:
+            print("  사람이 확인할 것:")
+            for c in checks:
+                print(f"    - {c}")
         print(f"  ✓ phase {self.phase} 완료")
 
 

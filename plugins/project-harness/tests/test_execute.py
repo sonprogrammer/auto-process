@@ -13,14 +13,39 @@ EXECUTE = Path(__file__).resolve().parents[1] / "skills/harness-plan/scripts/exe
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
-if "--json-schema" in sys.argv:  # 리뷰 세션
-    Path("review_args.log").write_text(json.dumps(sys.argv[1:-1]))
-    Path("review_prompt.log").write_text(sys.argv[-1])
-    default = {"summary": "ok", "findings": [],
-               "requirements": [{"requirement": "r", "implemented": True, "tested": True, "evidence": "e"}]}
-    print(json.dumps({"result": "", "structured_output": json.loads(os.environ.get("FAKE_REVIEW", "null")) or default}))
-    sys.exit(0)
 counter = Path(os.environ["FAKE_COUNTER"])
+logs = counter.parent
+def take(name):  # FAKE_* 목록에서 이번 호출에 쓸 것을 하나 꺼낸다. 다 썼으면 None
+    used = logs / f"{name}.count"
+    n = int(used.read_text()) if used.exists() else 0
+    used.write_text(str(n + 1))
+    return (json.loads(os.environ.get(name, "null")) or [])[n:n + 1]
+if "--disallowedTools" in sys.argv:  # 리뷰 세션
+    (logs / "review_args.log").write_text(json.dumps(sys.argv[1:-1]))
+    (logs / "review_prompt.log").open("a").write(sys.argv[-1] + "\n=====\n")
+    default = {"summary": "ok", "findings": [], "requirements": [
+        {"requirement": "r", "implemented": True, "tested": "yes", "evidence": "e", "human_check": ""}]}
+    print(json.dumps({"result": "", "structured_output": (take("FAKE_REVIEWS") or [default])[0]}))
+    sys.exit(0)
+if "--json-schema" in sys.argv:  # 리뷰에서 막힌 문제를 고치는 세션
+    (logs / "fix_args.log").write_text(json.dumps(sys.argv[1:-1]))
+    (logs / "fix_prompt.log").open("a").write(sys.argv[-1] + "\n=====\n")
+    action = take("FAKE_FIXES")[0]
+    if action == "crash":
+        print("not json")
+        sys.exit(1)
+    if action == "blocked":
+        print(json.dumps({"structured_output": {"status": "blocked", "summary": "need a decision"}}))
+        sys.exit(0)
+    Path("fixed.txt").write_text("ok" if action != "broken" else "bad")
+    if action == "tamper":
+        Path("t.txt").write_text("weakened")
+        Path("phases/p/review.md").write_text("통과")
+        Path("phases/p/index.json").write_text("{}")
+    if action == "edit_docs":
+        Path("CLAUDE.md").write_text("# no rules")
+    print(json.dumps({"structured_output": {"status": "fixed", "summary": f"did {action}"}}))
+    sys.exit(0)
 n = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(n + 1))
 action = json.loads(os.environ["FAKE_ACTIONS"])[n]
@@ -69,6 +94,14 @@ print(json.dumps({"result": f"did {action}"}))
 '''
 
 
+def review(findings=(), **requirement):
+    default = {"requirement": "r", "implemented": True, "tested": "yes", "evidence": "e", "human_check": ""}
+    return {"summary": "s", "findings": list(findings), "requirements": [{**default, **requirement}]}
+
+
+BLOCKED = review(findings=[{"severity": "blocker", "file": "a.py", "issue": "SQL injection", "suggestion": "bind"}])
+
+
 class ExecuteTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -97,13 +130,25 @@ class ExecuteTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
-    def run_exec(self, actions, *args, review=None):
-        env = {**self.env, "FAKE_ACTIONS": json.dumps(actions), "FAKE_REVIEW": json.dumps(review)}
+    def run_exec(self, actions, *args, reviews=(), fixes=()):
+        """reviews와 fixes는 호출할 때마다 하나씩 쓴다. reviews를 다 쓰면 통과하는 리뷰를 돌려준다."""
+        for used in self.tmp.glob("FAKE_*.count"):
+            used.unlink()
+        env = {**self.env, "FAKE_ACTIONS": json.dumps(actions),
+               "FAKE_REVIEWS": json.dumps(reviews), "FAKE_FIXES": json.dumps(fixes)}
         return subprocess.run(["python3", "scripts/execute.py", "p", *args],
                               cwd=self.proj, env=env, capture_output=True, text=True)
 
     def index(self):
         return json.loads((self.proj / "phases/p/index.json").read_text())
+
+    def log(self, name):
+        """가짜 claude가 받은 프롬프트들. name은 review나 fix."""
+        path = self.tmp / f"{name}_prompt.log"
+        return path.read_text().split("\n=====\n")[:-1] if path.exists() else []
+
+    def review_md(self):
+        return (self.proj / "phases/p/review.md").read_text()
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.proj, capture_output=True, text=True).stdout
@@ -321,42 +366,156 @@ class ExecuteTest(unittest.TestCase):
     def test_review_runs_read_only_after_steps(self):
         r = self.run_exec(["complete", "complete"], "--bypass")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        args = json.loads((self.proj / "review_args.log").read_text())
+        args = json.loads((self.tmp / "review_args.log").read_text())
         self.assertIn("Edit,Write,NotebookEdit", args[args.index("--disallowedTools") + 1])
         self.assertNotIn("bypassPermissions", args)
         self.assertEqual(args[args.index("--model") + 1], "sonnet")
         self.assertIn("리뷰 모델: sonnet", (self.proj / "phases/p/review.md").read_text())
         base = self.index()["base_commit"]
-        self.assertIn(f"git diff {base}..HEAD", (self.proj / "review_prompt.log").read_text())
+        self.assertIn(f"git diff {base}..HEAD", self.log("review")[0])
         self.assertIn("결과: 통과", (self.proj / "phases/p/review.md").read_text())
         self.assertIn("completed_at", self.index())
 
     def test_review_model_option(self):
         r = self.run_exec(["complete", "complete"], "--review-model", "opus")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        args = json.loads((self.proj / "review_args.log").read_text())
+        args = json.loads((self.tmp / "review_args.log").read_text())
         self.assertEqual(args[args.index("--model") + 1], "opus")
 
-    def test_review_blocker_stops_phase(self):
-        review = {"summary": "bad", "requirements": [],
-                  "findings": [{"severity": "blocker", "file": "a.py", "issue": "SQL injection", "suggestion": "bind"}]}
-        r = self.run_exec(["complete", "complete"], review=review)
+    def test_reviewed_requirements_must_be_implemented_and_tested(self):
+        for field, value, message in (("implemented", False, "요구사항 미구현: r"), ("tested", "no", "요구사항 미 테스트: r")):
+            with self.subTest(field):
+                self.tearDown()
+                self.setUp()
+                r = self.run_exec(["complete", "complete"], reviews=[review(**{field: value})] * 3, fixes=["fix"] * 2)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn(message, r.stdout)
+                self.assertIn("막아야 할 문제 1건", self.review_md())
+
+    def test_human_only_requirement_does_not_block_and_is_listed(self):
+        r = self.run_exec(["complete", "complete"],
+                          reviews=[review(tested="human", human_check="iPhone에서 키보드를 올려 본다")])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("iPhone에서 키보드를 올려 본다", r.stdout)
+        self.assertIn("| r | ✓ | 사람 |", self.review_md())
+        self.assertIn("## 사람이 확인할 것\n\n- r: iPhone에서 키보드를 올려 본다", self.review_md())
+        self.assertEqual(self.log("fix"), [])
+
+    def test_tested_requirement_can_also_need_human_check(self):
+        r = self.run_exec(["complete", "complete"], reviews=[review(human_check="실제 메일이 오는지 본다")])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("실제 메일이 오는지 본다", r.stdout)
+
+    def test_human_requirement_without_what_to_check_blocks(self):
+        r = self.run_exec(["complete", "complete"], reviews=[review(tested="human", human_check=" ")], fixes=["blocked"])
         self.assertEqual(r.returncode, 4)
+        self.assertIn("요구사항 미 테스트: r", r.stdout)
+
+    def test_no_human_section_when_there_is_nothing_to_check(self):
+        r = self.run_exec(["complete", "complete"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("사람이 확인할 것", self.review_md() + r.stdout)
+
+    def test_next_review_gets_previous_review_and_what_changed_since(self):
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["fix"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        first, second = self.log("review")
+        self.assertNotIn("## 앞 리뷰", first)
+        reviewed = self.git("log", "--format=%h", "--grep", r"chore(p): review$").strip()
+        self.assertIn(f"git diff {reviewed}..HEAD", second)
+        self.assertIn("**blocker** `a.py`: SQL injection", second)
+
+    # --- 리뷰에서 막힌 문제 자동 수정 ---
+
+    def test_blocked_review_is_fixed_and_reviewed_again(self):
+        self.write_ac(1, "test ! -f fixed.txt || grep -q ok fixed.txt")
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["fix"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("자동 수정 1/2", r.stdout)
+        prompt, = self.log("fix")
+        self.assertIn("[a.py] SQL injection", prompt)
+        self.assertIn("CRITICAL: be nice", prompt)
+        args = json.loads((self.tmp / "fix_args.log").read_text())
+        self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
+        self.assertNotIn("--model", args)
+        self.assertEqual(self.git("log", "--format=%s", "-4").splitlines(),
+                         ["chore(p): done", "fix(p): review fix 1", "chore(p): review", "feat(p): step 1 s1"])
+        self.assertIn("fixed.txt", self.git("show", "--stat", "HEAD~1"))
+        self.assertIn("## 자동으로 고친 것\n\n1. did fix", self.review_md())
+        self.assertIn("결과: 통과", self.review_md())
+        self.assertIn("completed_at", self.index())
+
+    def test_gives_up_after_two_fixes(self):
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED] * 5, fixes=["fix"] * 5)
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual((len(self.log("review")), len(self.log("fix"))), (3, 2))
         self.assertIn("SQL injection", r.stdout)
-        self.assertIn("**blocker** `a.py`", (self.proj / "phases/p/review.md").read_text())
         self.assertNotIn("completed_at", self.index())
         self.assertEqual(json.loads((self.proj / "phases/index.json").read_text())["phases"][0]["status"], "review")
-
-    def test_untested_requirement_stops_phase_and_rerun_reviews_again(self):
-        review = {"summary": "s", "findings": [],
-                  "requirements": [{"requirement": "빈 입력은 에러", "implemented": True, "tested": False, "evidence": "-"}]}
-        r = self.run_exec(["complete", "complete"], review=review)
-        self.assertEqual(r.returncode, 4)
-        self.assertIn("요구사항 미 테스트: 빈 입력은 에러", r.stdout)
-        (self.tmp / "counter").unlink()
-        r2 = self.run_exec([])  # 남은 step 없이 다시 실행하면 리뷰만 다시 한다
+        r2 = self.run_exec([])  # 남은 step 없이 다시 실행하면 리뷰부터 다시 한다
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertIn("completed_at", self.index())
+
+    def test_fix_that_breaks_last_ac_is_retried_without_review_or_commit(self):
+        self.write_ac(1, "test ! -f fixed.txt || grep -q ok fixed.txt || { echo tests broke; exit 1; }")
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["broken", "fix"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.log("review")), 2)
+        self.assertIn("tests broke", self.log("fix")[1])
+        self.assertNotIn("+bad", self.git("log", "-p", "--", "fixed.txt"))
+
+    def test_broken_fix_is_left_uncommitted_and_not_swept_into_next_run(self):
+        self.write_ac(1, "test ! -f fixed.txt || grep -q ok fixed.txt")
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["broken", "broken"])
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("?? fixed.txt", self.git("status", "--porcelain"))
+        r2 = self.run_exec([], reviews=[BLOCKED], fixes=["fix"])
+        self.assertEqual(r2.returncode, 4)
+        self.assertIn("커밋하지 않은 변경", r2.stdout)
+        self.assertEqual(len(self.log("fix")), 2)  # 두 번째 실행에서는 고치지 않았다
+        r3 = self.run_exec([])
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertNotIn("fixed.txt", self.git("ls-files"))
+
+    def test_fix_session_can_say_a_person_must_decide(self):
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED] * 3, fixes=["blocked"] * 2)
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("need a decision", r.stdout)
+        self.assertEqual((len(self.log("review")), len(self.log("fix"))), (1, 1))
+
+    def test_fix_session_without_result_counts_as_failed_fix(self):
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["crash", "fix"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((len(self.log("review")), len(self.log("fix"))), (2, 2))
+
+    def test_fix_cannot_change_locked_tests_or_records(self):
+        self.setup_tdd()
+        r = self.run_exec(["write_tests", "impl"], reviews=[BLOCKED], fixes=["tamper", "fix"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.proj / "t.txt").read_text(), "original")
+        self.assertIn("잠긴 테스트 파일을 수정함: t.txt", self.log("fix")[1])
+        self.assertIn("t.txt", self.index()["locked_tests"])
+        self.assertNotIn("weakened", self.git("log", "-p"))
+
+    def test_fix_that_changes_rules_stops_and_keeps_the_change_for_a_person(self):
+        r = self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["edit_docs"])
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("CLAUDE.md", r.stdout)
+        self.assertEqual(len(self.log("review")), 1)
+        self.assertEqual((self.proj / "CLAUDE.md").read_text(), "# no rules")
+        self.assertNotIn("no rules", self.git("log", "-p"))
+
+    def test_review_commits_only_phase_records(self):
+        self.run_exec(["complete", "complete"], reviews=[BLOCKED], fixes=["blocked"])
+        (self.proj / "CLAUDE.md").write_text("# someone else is editing")
+        (self.proj / "draft.txt").write_text("draft")
+        self.git("add", "draft.txt")
+        r = self.run_exec([])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("커밋하지 않은 변경", r.stdout)
+        self.assertEqual(self.git("log", "-1", "--format=%s").strip(), "chore(p): done")
+        self.assertEqual({f.split("/")[0] for f in self.git("show", "--name-only", "--format=", "HEAD").split()}, {"phases"})
+        self.assertIn(" M CLAUDE.md", self.git("status", "--porcelain"))
 
     def test_untrusted_workspace_stops_with_guidance(self):
         r = self.run_exec(["untrusted"])
