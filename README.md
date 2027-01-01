@@ -23,8 +23,8 @@ Claude Code 안에서 실행합니다.
 
 1. **폴더 신뢰**: 프로젝트 폴더에서 `claude`를 한 번 실행해 신뢰 창을 승인합니다. 신뢰하지 않으면 `.claude/settings.json`의 허용 목록이 자동 실행에 적용되지 않습니다.
 2. **하네스 만들기**: `/project-harness:harness-init` → `CLAUDE.md`와 `.claude/settings.json`이 생깁니다. `TODO`로 남은 곳을 채웁니다.
-3. **요구사항 적기**: `docs/`에 만들 기능의 요구사항을 목록으로 적습니다. 리뷰가 이 목록을 하나씩 대조합니다.
-4. **계획**: `/project-harness:harness-plan` → step 초안을 **직접 읽고 승인**하면 `docs/ARCHITECTURE.md`(설계), `phases/`, `scripts/execute.py`가 생깁니다.
+3. **기획 두기**: `docs/PRD.md`에 무엇을 만들지 적습니다. 번호 붙은 요구사항 목록은 없어도 됩니다.
+4. **계획**: `/project-harness:harness-plan` → 요구사항 목록이 없으면 `docs/requirements.md` 초안을 먼저 씁니다. 리뷰가 이 목록을 하나씩 대조하므로 **직접 읽고 승인**합니다. 이어서 step 초안을 **직접 읽고 승인**하면 `docs/ARCHITECTURE.md`(설계), `phases/`, `scripts/execute.py`가 생깁니다.
 5. **자동 실행**: 터미널에서
    ```
    python3 scripts/execute.py 0-mvp
